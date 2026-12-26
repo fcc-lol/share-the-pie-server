@@ -1,7 +1,7 @@
 import { SMTPServer } from "smtp-server";
 import { simpleParser } from "mailparser";
 import { MongoClient } from "mongodb";
-import OpenAI from "openai";
+import Anthropic from "@anthropic-ai/sdk";
 import dotenv from "dotenv";
 
 dotenv.config();
@@ -26,56 +26,55 @@ async function saveToDatabase(record) {
   }
 }
 
-const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
+const anthropic = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
 
-async function parseWithGPT(emailData) {
-  const completion = await openai.chat.completions.create({
+const text = { type: "string" };
+const number = { type: "number" };
+const object = (properties) => ({
+  type: "object",
+  properties,
+  required: Object.keys(properties),
+  additionalProperties: false
+});
+
+const receiptSchema = object({
+  transaction: object({ datetime: text, merchant: text }),
+  items: { type: "array", items: object({ name: text, price: number }) },
+  total: object({ subtotal: number, tax: number, tip: number, total: number })
+});
+
+async function parseWithClaude(emailData) {
+  const response = await anthropic.beta.messages.create({
+    model: "claude-opus-5-6",
+    max_tokens: 16000,
+    // If a safety filter declines by mistake, retry on another Claude model.
+    betas: ["server-side-fallback-2026-07-01"],
+    fallbacks: "default",
+    output_config: {
+      effort: "low",
+      format: { type: "json_schema", schema: receiptSchema }
+    },
     messages: [
       {
-        role: "system",
-        content: "You are a helpful assistant designed to output JSON."
-      },
-      { role: "user", content: emailData },
-      {
         role: "user",
-        content: `{
-            "transaction": {
-              "datetime": "DATE_TIME",
-              "merchant": "MERCHANT_NAME",
-            },
-            "items": [
-              {
-                "name": "ITEM_NAME",
-                "price": 0.00
-              },
-              {
-                "name": "ITEM_NAME",
-                "price": 0.00
-              },
-              {
-                "name": "ITEM_NAME",
-                "price": 0.00
-              }
-            ],
-            "total": {
-              "subtotal": 0.00,
-              "tax": 0.00,
-              "tip": 0.00,
-              "total": 0.00
-            }
-          }`
-      },
-      {
-        role: "user",
-        content:
-          "when did this transaction occur? what was the merchant's name? create a list of the items, excluding items that have zero price or no price or blank price, and show the grand total amount and tax and tip that is shown on this receipt, where the subtotal, tax, and tip needs to add up to the grand total"
+        content: [
+          { type: "text", text: `<email>\n${emailData}\n</email>` },
+          {
+            type: "text",
+            text: "when did this transaction occur? what was the merchant's name? create a list of the items, excluding items that have zero price or no price or blank price, and show the grand total amount and tax and tip that is shown on this receipt, where the subtotal, tax, and tip needs to add up to the grand total"
+          }
+        ]
       }
-    ],
-    model: "gpt-3.5-turbo-1106",
-    response_format: { type: "json_object" }
+    ]
   });
 
-  return completion.choices[0].message.content;
+  if (response.stop_reason !== "end_turn") {
+    throw new Error(`Claude stopped early: ${response.stop_reason}`);
+  }
+
+  return JSON.parse(
+    response.content.filter((block) => block.type === "text").at(-1).text
+  );
 }
 
 const server = new SMTPServer({
@@ -85,13 +84,12 @@ const server = new SMTPServer({
         console.log("error: ", err);
       }
 
-      let textFromGPT = await parseWithGPT(emailData.html);
-      let jsonFromGPT = JSON.parse(textFromGPT);
+      let parsedReceipt = await parseWithClaude(emailData.html);
 
       let record = {
         receipt: {
           original: emailData,
-          parsed: jsonFromGPT
+          parsed: parsedReceipt
         },
         groupId: emailData.to.text.replace(`@${process.env.DOMAIN_NAME}`, "")
       };
