@@ -5,6 +5,7 @@ import dotenv from "dotenv";
 import fs from "fs";
 import https from "https";
 import http from "http";
+import { ObjectId } from "mongodb";
 import { getSessionMembersData } from "./functions/session.js";
 import {
   addItemCheckedBy,
@@ -76,7 +77,21 @@ async function ensureSessionLoaded(sessionId) {
   }
 }
 
+function isValidSessionId(sessionId) {
+  return typeof sessionId === "string" && ObjectId.isValid(sessionId);
+}
+
 io.on("connection", (socket) => {
+  // Every client event carries a sessionId. Drop events without a valid one so
+  // a bad link or payload can't throw and take the server down for everyone.
+  socket.use(([event, data], next) => {
+    if (!isValidSessionId(data?.sessionId)) {
+      console.log(`Ignoring ${event}: invalid session ID`);
+      return;
+    }
+    next();
+  });
+
   socket.on("startSession", async (data) => {
     const { sessionId } = data;
 
@@ -95,7 +110,9 @@ io.on("connection", (socket) => {
     console.log(`Joining room ${sessionId} from ${joinedFrom}`);
     socket.join(sessionId);
 
-    await ensureSessionLoaded(sessionId);
+    await ensureSessionLoaded(sessionId).catch((err) =>
+      console.log(err.stack)
+    );
 
     joinedFromList[socket.id] = joinedFrom;
     await addSessionMember(sessionId, socket.id, joinedFrom).catch((err) =>
