@@ -50,10 +50,13 @@ export async function parseWithClaude(image) {
   const base64Data = dataUrlMatch ? dataUrlMatch[2] : image;
 
   try {
-    const response = await anthropic.messages.create({
-      model: "claude-opus-4-8",
+    const response = await anthropic.beta.messages.create({
+      model: "claude-opus-5-6",
       max_tokens: 16000,
-      output_config: { format: { type: "json_schema", schema: RECEIPT_SCHEMA } },
+      // If a safety filter declines by mistake, retry on another Claude model.
+      betas: ["server-side-fallback-2026-07-01"],
+      fallbacks: "default",
+      output_config: { effort: "low", format: { type: "json_schema", schema: RECEIPT_SCHEMA } },
       messages: [
         {
           role: "user",
@@ -77,6 +80,11 @@ export async function parseWithClaude(image) {
 
     if (response.stop_reason === "refusal") {
       console.error("Claude declined to parse receipt:", response.stop_details);
+      return undefined;
+    }
+
+    if (response.stop_reason !== "end_turn") {
+      console.error("Claude stopped early:", response.stop_reason);
       return undefined;
     }
 
